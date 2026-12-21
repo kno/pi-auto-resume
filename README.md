@@ -18,7 +18,7 @@ These interruptions break your flow and require manual intervention to continue.
 This extension handles all these cases automatically:
 
 - **Token truncation** → Sends continuation prompt to finish the response
-- **Rate limits (429)** → Waits for retry-after period, then retries
+- **Rate limits (429)** → Waits (exponential or Fibonacci backoff, honouring `Retry-After`) with a live countdown, then retries
 - **Plan/quota errors** → Notifies user to upgrade or switch provider
 - **Incomplete tool calls** → Prompts model to complete the tool call
 
@@ -30,11 +30,13 @@ This extension handles all these cases automatically:
 | **Rate limit handling** | Detects HTTP 429 and rate limit error messages |
 | **Plan limit detection** | Detects billing/quota exhaustion errors |
 | **Incomplete tool call detection** | Detects cut-off tool calls with empty arguments |
-| **Exponential backoff** | Rate limit retries use exponential backoff (1m, 2m, 4m...) |
-| **Retry-after support** | Respects `Retry-After` headers from providers |
+| **Configurable backoff** | `exponential` (default: 1m, 2m, 4m...) or `fibonacci` (1, 1, 2, 3, 5, 8... × base delay) |
+| **Retry-after support** | Waits the longer of the `Retry-After` header and the computed backoff |
+| **Live countdown** | Status line shows the retries, time left and resume clock time while waiting |
+| **Retry now / cancel** | `/auto-resume retry-now` and `/auto-resume cancel` (or Esc) end a wait early |
 | **Configurable limits** | Max resumes, delays, and retry counts are configurable |
 | **System prompt guidance** | Tells the model how to handle continuation gracefully |
-| **Manual control** | `/auto-resume` command for status, enable/disable, reset |
+| **Manual control** | `/auto-resume` command for status, enable/disable, reset, retry-now, cancel |
 
 ## Installation
 
@@ -61,7 +63,7 @@ pi install git:github.com/kasaiarashi/pi-auto-resume
 ### Manual install
 
 ```bash
-cp auto-resume-on-token-limit.ts ~/.pi/agent/extensions/
+cp auto-resume-on-token-limit.ts rate-limit.ts ~/.pi/agent/extensions/
 ```
 
 Pi will automatically load it on next startup.
@@ -80,6 +82,7 @@ Add to `~/.pi/agent/settings.json` (global) or `.pi/settings.json` (project):
     "rateLimit": {
       "enabled": true,
       "maxRetries": 3,
+      "backoff": "exponential",
       "baseDelayMs": 60000,
       "maxDelayMs": 3600000
     }
@@ -97,8 +100,9 @@ Add to `~/.pi/agent/settings.json` (global) or `.pi/settings.json` (project):
 | `continuePrompt` | (see above) | Prompt for truncated responses |
 | `rateLimit.enabled` | `true` | Enable rate limit handling |
 | `rateLimit.maxRetries` | `3` | Max rate limit retry attempts |
-| `rateLimit.baseDelayMs` | `60000` | Base delay (1 min) for exponential backoff |
-| `rateLimit.maxDelayMs` | `3600000` | Maximum delay (1 hour) |
+| `rateLimit.backoff` | `"exponential"` | Backoff schedule: `"exponential"` or `"fibonacci"` |
+| `rateLimit.baseDelayMs` | `60000` | Base delay (1 min) multiplied by the backoff factor |
+| `rateLimit.maxDelayMs` | `3600000` | Maximum computed delay (1 hour) |
 
 ## Commands
 
@@ -108,6 +112,8 @@ Add to `~/.pi/agent/settings.json` (global) or `.pi/settings.json` (project):
 | `/auto-resume on` or `/auto-resume enable` | Enable auto-resume |
 | `/auto-resume off` or `/auto-resume disable` | Disable auto-resume |
 | `/auto-resume reset` | Reset all counters |
+| `/auto-resume retry-now` | End the current rate limit wait and retry immediately |
+| `/auto-resume cancel` | End the current rate limit wait without retrying and reset the rate limit counter |
 
 ## How It Works
 
@@ -122,9 +128,61 @@ Add to `~/.pi/agent/settings.json` (global) or `.pi/settings.json` (project):
 ### Rate Limit Handling
 
 1. **Detection**: HTTP 429 responses or rate limit error messages
-2. **Wait**: Respects `Retry-After` header or calculates exponential backoff
-3. **Retry**: Sends continue message after delay
-4. **Limits**: Stops after `maxRetries` attempts
+2. **Wait**: Waits the longer of the `Retry-After` header (seconds or HTTP-date; unparsable values are ignored) and the delay computed by the configured backoff
+3. **Countdown**: Shows a live status line while waiting
+4. **Retry**: Sends continue message after delay
+5. **Limits**: Stops after `maxRetries` attempts
+
+#### Backoff
+
+For attempt *n* (1-based) the computed delay is `baseDelayMs × factor(n)`, capped by `maxDelayMs`:
+
+- `exponential` (default): `factor(n) = 2^(n-1)` → 1, 2, 4, 8...
+- `fibonacci`: `factor(n) = F(n)` → 1, 1, 2, 3, 5, 8, 13, 21, 34, 55...
+
+Example: up to 10 retries with a Fibonacci schedule starting at 5 seconds:
+
+```json
+{
+  "autoResume": {
+    "rateLimit": {
+      "backoff": "fibonacci",
+      "maxRetries": 10,
+      "baseDelayMs": 5000
+    }
+  }
+}
+```
+
+| Retry | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
+|-------|---|---|---|---|---|---|---|---|---|----|
+| Wait  | 5s | 5s | 10s | 15s | 25s | 40s | 65s | 105s | 170s | 275s |
+
+Total: 715s (≈ 12 minutes). If the provider sends `Retry-After`, each wait is `max(Retry-After, computed delay)`.
+
+#### Countdown, retry now and cancel
+
+While waiting, the status line shows how long is left and when the retry will happen:
+
+```
+⏳ rate limit · retry 3/10 in 1m 42s · resumes at 10:31:15
+```
+
+The initial notification includes the resume time too, and `/auto-resume status` shows the remaining time. The wait can be ended early:
+
+- `/auto-resume retry-now` retries immediately.
+- `/auto-resume cancel` does not retry and resets the rate limit counter.
+- Pressing Esc (agent abort, or the Esc key while waiting) cancels the wait like `/auto-resume cancel`.
+
+The status line is cleared whenever the wait ends.
+
+## Tests
+
+```bash
+npm test
+```
+
+Runs `rate-limit.test.ts` with Node's built-in test runner (no dependencies; Node ≥ 22.6 with `--experimental-strip-types`).
 
 ### Plan Limit Handling
 

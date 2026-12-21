@@ -10,6 +10,8 @@
  * 5. CONTEXT OVERFLOW: ( defers to Pi's built-in auto-compaction)
  *
  * For rate limits and plan exhaustion, the extension waits and retries automatically.
+ * While waiting, a live countdown (with the resume time) is shown in the status line;
+ * `/auto-resume retry-now` retries immediately, `/auto-resume cancel` (or Esc) gives up.
  * For token limits and incomplete tool calls, it sends a continuation prompt.
  *
  * Configuration via settings.json:
@@ -22,6 +24,7 @@
  *     "rateLimit": {
  *       "enabled": true,
  *       "maxRetries": 3,
+ *       "backoff": "exponential",   // or "fibonacci"
  *       "baseDelayMs": 60000,
  *       "maxDelayMs": 3600000
  *     }
@@ -34,14 +37,31 @@
  * Or install to ~/.pi/agent/extensions/ for auto-discovery.
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  computeDelay,
+  formatClock,
+  formatRemaining,
+  parseRetryAfter,
+  resolveDelay,
+  startRateLimitWait,
+  type BackoffMode,
+  type RateLimitWait,
+  type WaitOutcome,
+} from "./rate-limit.ts";
 
 interface RateLimitConfig {
   /** Whether to handle rate limits (default: true) */
   enabled: boolean;
   /** Max retry attempts for rate limits (default: 3) */
   maxRetries: number;
-  /** Base delay in ms for exponential backoff (default: 60000 = 1 min) */
+  /**
+   * Backoff schedule (default: "exponential").
+   * - exponential: baseDelayMs * 2^(attempt-1)
+   * - fibonacci:   baseDelayMs * F(attempt) with F = 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, ...
+   */
+  backoff: BackoffMode;
+  /** Base delay in ms for the backoff schedule (default: 60000 = 1 min) */
   baseDelayMs: number;
   /** Maximum delay in ms (default: 3600000 = 1 hour) */
   maxDelayMs: number;
@@ -69,6 +89,7 @@ const DEFAULT_CONFIG: AutoResumeConfig = {
   rateLimit: {
     enabled: true,
     maxRetries: 3,
+    backoff: "exponential",
     baseDelayMs: 60000, // 1 minute
     maxDelayMs: 3600000, // 1 hour
   },
@@ -131,6 +152,10 @@ export default function (pi: ExtensionAPI) {
   let lastResumedMessageId: string | null = null;
   let lastRateLimitTime: number = 0;
 
+  const RATE_LIMIT_STATUS_KEY = "auto-resume-rate-limit";
+  // Rate-limit waits currently in progress (normally at most one)
+  const activeWaits = new Set<RateLimitWait>();
+
   // Load config from settings
   const loadConfig = () => {
     try {
@@ -150,6 +175,10 @@ export default function (pi: ExtensionAPI) {
               ...(settings.autoResume.rateLimit || {}),
             },
           };
+          // Unknown values fall back to the upstream default
+          if (config.rateLimit.backoff !== "fibonacci") {
+            config.rateLimit.backoff = "exponential";
+          }
         }
       }
     } catch {
@@ -167,17 +196,79 @@ export default function (pi: ExtensionAPI) {
     return BILLING_LIMIT_PATTERNS.some((pattern) => pattern.test(errorMessage));
   };
 
-  // Calculate delay with exponential backoff
-  const calculateDelay = (attempt: number): number => {
-    const delay = config.rateLimit.baseDelayMs * Math.pow(2, attempt - 1);
-    return Math.min(delay, config.rateLimit.maxDelayMs);
-  };
+  // Calculate delay for the configured backoff schedule (exponential or fibonacci)
+  const calculateDelay = (attempt: number): number => computeDelay(attempt, config.rateLimit);
 
   // Format delay for display
   const formatDelay = (ms: number): string => {
     if (ms < 60000) return `${Math.round(ms / 1000)}s`;
     if (ms < 3600000) return `${Math.round(ms / 60000)}m`;
     return `${Math.round(ms / 3600000 * 10) / 10}h`;
+  };
+
+  /**
+   * Single wait used by every rate-limit path. Shows a live countdown in the
+   * status line, and ends on: delay elapsed, `/auto-resume retry-now`,
+   * `/auto-resume cancel`, or the user's Esc / agent abort.
+   * Returns true when the caller should go on and retry.
+   */
+  const waitForRateLimit = async (
+    ctx: ExtensionContext,
+    delayMs: number,
+    attempt: number,
+    label: string
+  ): Promise<boolean> => {
+    const wait = startRateLimitWait({
+      delayMs,
+      attempt,
+      maxRetries: config.rateLimit.maxRetries,
+      setStatus: (text) => {
+        if (ctx.hasUI) ctx.ui.setStatus(RATE_LIMIT_STATUS_KEY, text);
+      },
+      // Agent abort signal (Esc while the agent turn is active)
+      signal: ctx.signal,
+    });
+    activeWaits.add(wait);
+
+    // Esc as raw terminal input (interactive mode); not consumed, so Pi still sees it
+    let unsubscribe: (() => void) | undefined;
+    if (ctx.hasUI && wait.active && typeof ctx.ui.onTerminalInput === "function") {
+      unsubscribe = ctx.ui.onTerminalInput((data: string) => {
+        if (data === "\x1b") wait.end("aborted");
+        return undefined;
+      });
+    }
+
+    if (ctx.hasUI && wait.active) {
+      ctx.ui.notify(
+        `${label} Waiting ${formatDelay(delayMs)}, resumes at ${formatClock(wait.resumeAtMs)} ` +
+          `(${attempt}/${config.rateLimit.maxRetries}). ` +
+          `/auto-resume retry-now to retry now, /auto-resume cancel or Esc to cancel.`,
+        "warning"
+      );
+    }
+
+    let outcome: WaitOutcome;
+    try {
+      outcome = await wait.result;
+    } finally {
+      activeWaits.delete(wait);
+      unsubscribe?.();
+    }
+
+    if (outcome === "cancel" || outcome === "aborted") {
+      rateLimitRetryCount = 0;
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          outcome === "aborted"
+            ? "Rate limit wait aborted. Not retrying."
+            : "Rate limit wait cancelled. Not retrying.",
+          "info"
+        );
+      }
+      return false;
+    }
+    return true;
   };
 
   // Reset counters on new session
@@ -194,11 +285,9 @@ export default function (pi: ExtensionAPI) {
     if (!config.enabled || !config.rateLimit.enabled) return;
 
     if (event.status === 429) {
-      const retryAfterHeader = event.headers["retry-after"];
-      const retryAfterSeconds = retryAfterHeader ? parseInt(retryAfterHeader, 10) : null;
-      const delayMs = retryAfterSeconds
-        ? retryAfterSeconds * 1000
-        : calculateDelay(rateLimitRetryCount + 1);
+      // Wait whichever is longer: what the provider asked or what the backoff computes
+      const retryAfterMs = parseRetryAfter(event.headers["retry-after"], Date.now());
+      const delayMs = resolveDelay(retryAfterMs, calculateDelay(rateLimitRetryCount + 1));
 
       rateLimitRetryCount++;
       lastRateLimitTime = Date.now();
@@ -213,16 +302,10 @@ export default function (pi: ExtensionAPI) {
         return;
       }
 
-      if (ctx.hasUI) {
-        const delayStr = formatDelay(delayMs);
-        ctx.ui.notify(
-          `Rate limited (429). Waiting ${delayStr} before retry... (${rateLimitRetryCount}/${config.rateLimit.maxRetries})`,
-          "warning"
-        );
+      // Wait for the delay (live countdown; can be cut short or cancelled)
+      if (!(await waitForRateLimit(ctx, delayMs, rateLimitRetryCount, "Rate limited (429)."))) {
+        return;
       }
-
-      // Wait for the delay
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
 
       // Pi's built-in retry should handle the actual retry
       // But if it doesn't, we can send a continue message
@@ -319,14 +402,9 @@ export default function (pi: ExtensionAPI) {
 
       const delayMs = calculateDelay(rateLimitRetryCount);
 
-      if (ctx.hasUI) {
-        ctx.ui.notify(
-          `Rate limit detected. Waiting ${formatDelay(delayMs)} before retry... (${rateLimitRetryCount}/${config.rateLimit.maxRetries})`,
-          "warning"
-        );
+      if (!(await waitForRateLimit(ctx, delayMs, rateLimitRetryCount, "Rate limit detected."))) {
+        return;
       }
-
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
 
       if (ctx.isIdle()) {
         try {
@@ -454,6 +532,16 @@ When your response is cut off due to token limits, you will receive a continuati
     };
   });
 
+  // Extra status line describing the wait in progress, if any
+  const waitStatusLine = (): string => {
+    const wait = [...activeWaits].pop();
+    if (!wait) return "";
+    return (
+      `\n  Waiting for rate limit: ${formatRemaining(wait.remainingMs())} left ` +
+      `(resumes at ${formatClock(wait.resumeAtMs)})`
+    );
+  };
+
   // Register commands
   pi.registerCommand("auto-resume", {
     description: "Check auto-resume status or configure",
@@ -468,9 +556,31 @@ When your response is cut off due to token limits, you will receive a continuati
             `  Rate limit retries: ${rateLimitRetryCount}/${config.rateLimit.maxRetries}\n` +
             `  Rate limit handling: ${config.rateLimit.enabled ? "enabled" : "disabled"}\n` +
             `  Delay: ${config.delayMs}ms\n` +
-            `  Rate limit base delay: ${formatDelay(config.rateLimit.baseDelayMs)}`,
+            `  Backoff: ${config.rateLimit.backoff}\n` +
+            `  Rate limit base delay: ${formatDelay(config.rateLimit.baseDelayMs)}` +
+            waitStatusLine(),
           "info"
         );
+        return;
+      }
+
+      if (subcommand === "retry-now") {
+        if (activeWaits.size === 0) {
+          ctx.ui.notify("No rate limit wait in progress.", "info");
+          return;
+        }
+        for (const wait of [...activeWaits]) wait.end("retry-now");
+        ctx.ui.notify("Retrying now.", "info");
+        return;
+      }
+
+      if (subcommand === "cancel") {
+        if (activeWaits.size === 0) {
+          ctx.ui.notify("No rate limit wait in progress.", "info");
+          return;
+        }
+        for (const wait of [...activeWaits]) wait.end("cancel");
+        ctx.ui.notify("Rate limit wait cancelled. Not retrying.", "info");
         return;
       }
 
@@ -495,7 +605,7 @@ When your response is cut off due to token limits, you will receive a continuati
       }
 
       ctx.ui.notify(
-        "Usage: /auto-resume [status|on|off|reset]",
+        "Usage: /auto-resume [status|on|off|reset|retry-now|cancel]",
         "info"
       );
     },
