@@ -62,8 +62,12 @@ pi install git:github.com/kasaiarashi/pi-auto-resume
 
 ### Manual install
 
+Copy the package as one folder (Pi loads every top-level `.ts` in `extensions/` as an
+extension, so `rate-limit.ts` must not be copied there on its own):
+
 ```bash
-cp auto-resume-on-token-limit.ts rate-limit.ts ~/.pi/agent/extensions/
+mkdir -p ~/.pi/agent/extensions/pi-auto-resume
+cp package.json auto-resume-on-token-limit.ts rate-limit.ts ~/.pi/agent/extensions/pi-auto-resume/
 ```
 
 Pi will automatically load it on next startup.
@@ -176,14 +180,6 @@ The initial notification includes the resume time too, and `/auto-resume status`
 
 The status line is cleared whenever the wait ends.
 
-## Tests
-
-```bash
-npm test
-```
-
-Runs `rate-limit.test.ts` with Node's built-in test runner (no dependencies; Node ≥ 22.6 with `--experimental-strip-types`).
-
 ### Plan Limit Handling
 
 1. **Detection**: Error messages matching billing/quota patterns
@@ -215,6 +211,14 @@ Pi already has built-in auto-compaction for context window overflow. This extens
 2. **Provider rate limits** (HTTP 429)
 3. **Plan/quota exhaustion** (billing errors)
 4. **Incomplete tool calls** (truncated JSON)
+
+## Tests
+
+```bash
+npm test
+```
+
+Runs `rate-limit.test.ts` with Node's built-in test runner (no dependencies; Node ≥ 22.6 with `--experimental-strip-types`).
 
 ## License
 

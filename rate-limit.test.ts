@@ -355,6 +355,30 @@ describe("extension integration (shared wait, commands, Esc)", () => {
     assert.deepEqual(t.sent, []);
   });
 
+  it("429: Esc sent with the Kitty keyboard protocol also cancels the wait", async () => {
+    const t = load();
+    const done = t.handlers.get("after_provider_response")!(rateLimited("120"), t.ctx);
+    await t.tick();
+    const ret = t.termHandlers[0]!("\x1b[27u") as { consume?: boolean } | undefined;
+    assert.notEqual(ret?.consume, true);
+    await done;
+    assert.equal(t.statuses.at(-1), undefined);
+    assert.deepEqual(t.sent, []);
+  });
+
+  it("session_shutdown ends a pending wait and clears the status without retrying", async () => {
+    const t = load();
+    const done = t.handlers.get("after_provider_response")!(rateLimited("120"), t.ctx);
+    await t.tick();
+    assert.equal(t.statuses.at(-1) !== undefined, true);
+    const notesBefore = t.notifications.length;
+    await t.handlers.get("session_shutdown")!({}, t.ctx);
+    await done;
+    assert.equal(t.statuses.at(-1), undefined);
+    assert.deepEqual(t.sent, []);
+    assert.equal(t.notifications.length, notesBefore, "no notification on the stale context");
+  });
+
   it("429: aborting ctx.signal cancels the wait", async () => {
     const t = load();
     const ac = new AbortController();

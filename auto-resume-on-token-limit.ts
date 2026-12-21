@@ -155,6 +155,8 @@ export default function (pi: ExtensionAPI) {
   const RATE_LIMIT_STATUS_KEY = "auto-resume-rate-limit";
   // Rate-limit waits currently in progress (normally at most one)
   const activeWaits = new Set<RateLimitWait>();
+  /** Waits ended by session_shutdown: their context must not be used again. */
+  const shutdownWaits = new Set<RateLimitWait>();
 
   // Load config from settings
   const loadConfig = () => {
@@ -234,7 +236,8 @@ export default function (pi: ExtensionAPI) {
     let unsubscribe: (() => void) | undefined;
     if (ctx.hasUI && wait.active && typeof ctx.ui.onTerminalInput === "function") {
       unsubscribe = ctx.ui.onTerminalInput((data: string) => {
-        if (data === "\x1b") wait.end("aborted");
+        // Plain Esc, or Esc as reported by the Kitty keyboard protocol (CSI 27 u).
+        if (data === "\x1b" || data === "\x1b[27u") wait.end("aborted");
         return undefined;
       });
     }
@@ -253,7 +256,17 @@ export default function (pi: ExtensionAPI) {
       outcome = await wait.result;
     } finally {
       activeWaits.delete(wait);
-      unsubscribe?.();
+      try {
+        unsubscribe?.();
+      } catch {
+        // The session may already be gone (session_shutdown).
+      }
+    }
+
+    if (shutdownWaits.delete(wait)) {
+      // Ended by session_shutdown: never touch the stale context again.
+      rateLimitRetryCount = 0;
+      return false;
     }
 
     if (outcome === "cancel" || outcome === "aborted") {
@@ -487,6 +500,14 @@ export default function (pi: ExtensionAPI) {
       }
       resumeCount--;
       lastResumedMessageId = null;
+    }
+  });
+
+  // A session that ends or reloads mid-wait must not retry later on a stale context.
+  pi.on("session_shutdown", async () => {
+    for (const wait of [...activeWaits]) {
+      shutdownWaits.add(wait);
+      wait.end("cancel");
     }
   });
 
